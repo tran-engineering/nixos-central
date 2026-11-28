@@ -1071,19 +1071,45 @@ in
             stateVersion = central.release;
             inherit system;
           }).config;
-        # Stub central whose home builds offline (sandbox off in the VM): what
-        # `home-manager switch` builds, an activate that does nothing and no news.
+        # Stub central whose home "builds" offline: what `home-manager switch`
+        # builds, an activate that does nothing and no news. The stubs are
+        # fixed-output derivations, so their output paths depend only on name and
+        # hash: built here (stubOutputs) and copied into the VM, they are already
+        # valid there and the VM's Nix builds nothing. Building them in the VM
+        # (sandbox off) was killed with signal 9 on GitHub's runners, some race
+        # in Nix that this test is not about.
+        stubs = {
+          stub-home = {
+            hash = "sha256-IsQp67zzCWYNTU+1UrelUe7pKZsRvbV4R2ABX88X8dA=";
+            script = "mkdir $out && printf '#!/bin/sh\\ntrue\\n' > $out/activate && chmod +x $out/activate";
+          };
+          stub-news = {
+            hash = "sha256-7CWBF3KH7+CGfcMcnIQN6UwtuaVxwL4GDc8M1RRVgjQ=";
+            script = "printf '%s' '{\"display\":\"silent\",\"entries\":[]}' > $out";
+          };
+        };
+        stubOutputs = lib.mapAttrsToList (
+          name: stub:
+          pkgs.runCommand name {
+            outputHashMode = "recursive";
+            outputHash = stub.hash;
+          } stub.script
+        ) stubs;
+        # In the VM: the same name and hash (so the same output path); the
+        # builder only runs if the output is missing.
         buildableCentral = pkgs.writeText "flake.nix" ''
           { outputs = _: { lib.mkHome = _: let
-            stub = name: script: derivation {
+            stub = name: hash: script: derivation {
               inherit name;
               system = "${system}";
               builder = "${pkgs.runtimeShell}";
-              args = [ "-c" script ];
+              args = [ "-c" "PATH=${pkgs.coreutils}/bin; ''${script}" ];
+              outputHashMode = "recursive";
+              outputHash = hash;
             };
           in {
-            activationPackage = stub "stub-home" "${pkgs.coreutils}/bin/mkdir $out && printf '#!${pkgs.runtimeShell}\\ntrue\\n' > $out/activate && ${pkgs.coreutils}/bin/chmod +x $out/activate";
-            config.news.json.output = stub "stub-news" "printf '%s' '{\"display\":\"silent\",\"entries\":[]}' > $out";
+            activationPackage = stub "stub-home" ${builtins.toJSON stubs.stub-home.hash} ${builtins.toJSON stubs.stub-home.script};
+            config.news.json.output = stub "stub-news" ${builtins.toJSON stubs.stub-news.hash} ${builtins.toJSON stubs.stub-news.script};
           }; }; }
         '';
         buildableHome = pkgs.writeText "flake.nix" ''
@@ -1102,12 +1128,14 @@ in
               commands
             ];
             users.users.alice.linger = true;
-            # Lets the buildable stub central use store paths it doesn't declare.
+            # Lets the stub builders use store paths they don't declare, should
+            # an output be missing.
             nix.settings.sandbox = false;
             virtualisation.additionalPaths = [
               pkgs.runtimeShell
               pkgs.coreutils
-            ];
+            ]
+            ++ stubOutputs;
           };
         testScript = ''
           def alice(cmd):
@@ -1207,6 +1235,7 @@ in
               lock = machine.succeed("md5sum ~alice/home-ok/flake.lock")
               out = machine.succeed(alice("home-upgrade"))
               assert "The latest update is active." in out, out
+              assert "will be built" not in out, "stub outputs prebuilt, nothing built in the VM"
               assert machine.succeed("md5sum ~alice/home-ok/flake.lock") == lock, "central unchanged"
               assert int(machine.succeed(f"stat -c %Y {stamp}")) > 0, "stamp touched"
               # The stamp holds the completion time, and no temporary file is left.
