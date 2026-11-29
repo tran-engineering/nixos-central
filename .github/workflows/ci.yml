@@ -44,7 +44,8 @@ jobs:
           test "$EDITOR" = vim                                  # from modules/home/base.nix
           command -v home-manager vim
           grep -q pre-existing ~/.bashrc.backup                 # replaced dotfile kept
-          test -f ~/.config/systemd/user/home-manager-auto-upgrade.timer
+          command -v nixos-central
+          test ! -e ~/.config/systemd/user/home-manager-auto-upgrade.timer   # updates only with nixos-central upgrade
           if grep -q 'profile = ' ~/.config/home-manager/flake.nix; then exit 1; fi   # no profile without an overlay
 
       - name: Refuses --profile, pointing to the overlay
@@ -66,10 +67,14 @@ jobs:
           grep -q 'ci-overlay' ~/.nixos-central-overlay-profile                # that profile's file
           grep -q 'from the overlay' ~/.nixos-central-overlay-test            # overlay's file
           command -v zsh                                                      # centralModules.zsh
-          grep -q 'nix flake update central private' "$(sed -n 's/^ExecStart=//p' ~/.config/systemd/user/home-manager-auto-upgrade.service)"
+          # nixos-central upgrade (the script the command runs) updates both inputs.
+          upgrade=$(grep -oE '/nix/store/[^ ]+/bin/nixos-central-upgrade' "$(readlink -f "$(command -v nixos-central)")" | head -1)
+          grep -qE "^ *inputs=\('?central'? '?private'?\)" "$upgrade"
           grep -q 'github.com ssh-ed25519' ~/.ssh/known_hosts
           nixos-central private remove
           if grep -qE 'inputs\.private|inherit private|central, private|profile = ' ~/.config/home-manager/flake.nix; then exit 1; fi
+          if out=$(nixos-central upgrade --private 2>&1); then exit 1; fi       # no overlay left to update
+          grep -q 'has no private overlay' <<<"$out"
           test ! -e ~/.nixos-central-overlay-test
           test ! -e ~/.nixos-central-overlay-profile
 
