@@ -150,8 +150,18 @@ let
         ''
           user = "systemctl --user -M alice@"
           unit = "nixos-central-reboot-notify"
+          # By syslog identifier, not _SYSTEMD_USER_UNIT: journald finds the unit
+          # from the sender's cgroup, which can fail once the short-lived
+          # service has exited, and then the line has no unit field.
           def notifications():
-              return int(machine.succeed(f"journalctl _SYSTEMD_USER_UNIT={unit}.service | grep -c 'notified about' || true").strip())
+              return int(machine.succeed(f"journalctl -t {unit} | grep -c 'notified about' || true").strip())
+          # journald may not have written the last lines yet.
+          def expect_notifications(n):
+              def ok(last_try):
+                  got = notifications()
+                  assert got == n or not last_try, f"expected {n} notification(s), got {got}"
+                  return got == n
+              retry(ok, timeout_seconds=10)
 
           # Test VMs boot without a system profile; start from a regular installed state.
           machine.succeed("nix-env -p /nix/var/nix/profiles/system --set $(readlink -f /run/booted-system)")
@@ -180,13 +190,13 @@ let
 
           with subtest("no notification without a staged update"):
               machine.succeed(f"{user} start {unit}.service")
-              assert notifications() == 0
+              expect_notifications(0)
 
           with subtest("staged update notifies once"):
               machine.succeed("nix-env -p /nix/var/nix/profiles/system --set ${builtins.head fake}")
               machine.succeed(f"{user} start {unit}.service")
               machine.succeed(f"{user} start {unit}.service")
-              assert notifications() == 1, f"expected 1 notification, got {notifications()}"
+              expect_notifications(1)
         ''
         + (
           if headless then
@@ -207,7 +217,7 @@ let
           with subtest("after reboot into the staged generation: no notification"):
               machine.succeed("nix-env -p /nix/var/nix/profiles/system --set $(readlink -f /run/booted-system)")
               machine.succeed(f"{user} start {unit}.service")
-              assert notifications() == 1
+              expect_notifications(1)
 
           ${extraScript}
         '';
@@ -280,6 +290,9 @@ in
             serviceConfig = {
               Type = "oneshot";
               ExecStart = "/etc/envfs-test/usr-bin-bash";
+              # Found in the journal by this, not by unit: journald may not
+              # attribute the output of an exited service to its unit.
+              SyslogIdentifier = "envfs-no-path";
             };
           };
         };
@@ -305,7 +318,7 @@ in
         machine.succeed("env -i /usr/bin/env true")
         machine.fail("env -i /usr/bin/hello")
         machine.succeed("systemctl start envfs-no-path.service")
-        machine.succeed("journalctl -u envfs-no-path.service -o cat | grep -E '^[0-9]+\\.'")
+        machine.wait_until_succeeds("journalctl -t envfs-no-path -o cat | grep -E '^[0-9]+\\.'", timeout=10)
       '';
     };
 
